@@ -1,0 +1,29 @@
+# Python / Virtual Environment
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Databases & Local User State
+*.db
+*.sqlite3
+
+# Generated Sample Media
+samples/
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/.idea/
+android/local.properties
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
