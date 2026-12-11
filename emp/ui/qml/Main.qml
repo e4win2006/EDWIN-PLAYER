@@ -14,7 +14,7 @@ ApplicationWindow {
     minimumWidth: 960
     minimumHeight: 620
     visible: true
-    title: "Edwin Media Player (EMP)"
+    title: "Edwin Media Player 2.0 (EMP)"
     color: theme.windowBg
 
     property string activePage: "home"
@@ -240,6 +240,21 @@ ApplicationWindow {
                 ConversionStudioView {
                     anchors.fill: parent
                     visible: root.activePage === "conversion_studio"
+                    theme: theme
+                    bridge: empBridge
+                }
+
+                DiscoveryView {
+                    anchors.fill: parent
+                    visible: root.activePage === "discovery"
+                    theme: theme
+                    bridge: empBridge
+                    onPlayMediaRequested: (u, t) => root.playMedia(u, t)
+                }
+
+                EnhancementStudioView {
+                    anchors.fill: parent
+                    visible: root.activePage === "enhancement_studio"
                     theme: theme
                     bridge: empBridge
                 }

@@ -58,22 +58,22 @@ Item {
                         Layout.fillWidth: true
                         spacing: 6
                         Text {
-                            text: "EDWIN MEDIA PLAYER"
+                            text: "EDWIN MEDIA PLAYER 2.0"
                             color: homeView.theme.accentColor
                             font.pixelSize: 11
                             font.bold: true
                             font.letterSpacing: 2.0
                         }
                         Text {
-                            text: "Beyond Playback. Beyond Formats."
+                            text: "Beyond Playback. Beyond Formats. Beyond Expectations."
                             color: homeView.theme.textPrimary
-                            font.pixelSize: 24
+                            font.pixelSize: 22
                             font.bold: true
                         }
                         Text {
-                            text: "Universal 4K/8K HDR playback • Document Media Decoder • Conversion Studio • Offline AI"
+                            text: "4K/8K HDR • VLC Parity • Document Media Decoder • EAI • EGI • Discovery & Enhancement Studio"
                             color: homeView.theme.textSecondary
-                            font.pixelSize: 13
+                            font.pixelSize: 12
                         }
                     }
 

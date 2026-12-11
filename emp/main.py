@@ -37,9 +37,9 @@ def main(argv: list[str] | None = None) -> int:
     os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
     app = QGuiApplication(argv if argv is not None else sys.argv)
-    app.setApplicationName("Edwin Media Player")
+    app.setApplicationName("Edwin Media Player 2.0")
     app.setOrganizationName("EdwinMedia")
-    app.setApplicationVersion("1.0.0")
+    app.setApplicationVersion("2.0.0")
 
     bridge = EmpBridge()
     app.aboutToQuit.connect(bridge.shutdown)

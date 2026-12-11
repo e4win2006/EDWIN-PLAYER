@@ -33,8 +33,14 @@ from emp.core.subtitle_engine import (
 )
 from emp.document_decoder.analyzer import DocumentScanReport
 from emp.document_decoder.pipeline import DocumentMediaPipeline
+from emp.discovery.media_discovery import MediaDiscoveryEngine
+from emp.discovery.scene_intelligence import SceneIntelligenceEngine
+from emp.ecosystem.continuity import export_sync_bundle, import_sync_bundle
+from emp.ecosystem.media_server import EmpMediaServer
 from emp.gpu.benchmark import run_lightweight_capability_check
 from emp.gpu.selector import ENCODER_MODES, GPU_POLICIES, GpuWorkloadManager
+from emp.studio.audio_intelligence import analyze_audio_profile
+from emp.studio.video_enhancer import VideoEnhancementConfig, render_comparison_frames
 
 
 def _item_to_dict(item: MediaItem) -> dict[str, Any]:
@@ -74,17 +80,26 @@ class EmpBridge(QObject):
     eaiChanged = Signal()
     egiChanged = Signal()
     egiBenchmarkFinished = Signal("QVariantMap")
+    discoveryResult = Signal("QVariantMap")
+    sceneAnalysisFinished = Signal("QVariantList")
+    enhancementComparisonReady = Signal(str, str)
+    audioAnalysisFinished = Signal("QVariantMap")
+    mediaServerChanged = Signal(bool, str, str)
     statusMessage = Signal(str)
 
     def __init__(self, db_path: str | Path | None = None, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.library = LibraryDatabase(db_path=db_path)
         self.intelligence = EdwinIntelligence(self.library)
+        self.discovery = MediaDiscoveryEngine(self.library)
+        scene_db = None if db_path is None else (Path(db_path).parent / "scenes_test.db" if str(db_path) != ":memory:" else ":memory:")
+        self.scenes = SceneIntelligenceEngine(db_path=scene_db)
         eai_db = None if db_path is None else (Path(db_path).parent / "eai_test.db" if str(db_path) != ":memory:" else ":memory:")
         shortcuts_cfg = None if db_path is None else (Path(db_path).parent / "shortcuts_test.json" if str(db_path) != ":memory:" else Path(Path.home() / ".edwin_media_player" / "shortcuts_test.json"))
         self.eai = EdwinAdaptiveIntelligence(db_path=eai_db)
         self.egi = GpuWorkloadManager()
         self.shortcuts = ShortcutManager(config_path=shortcuts_cfg)
+        self.media_server = EmpMediaServer(self.library, host="127.0.0.1", port=0)
         self.doc_pipeline = DocumentMediaPipeline()
         self.dsp = AudioDSPConfig()
         self.plugins = PluginManager()
@@ -95,7 +110,9 @@ class EmpBridge(QObject):
         self._last_decoded_temp_path: str = ""
 
     def shutdown(self) -> None:
+        self.media_server.stop()
         self.doc_pipeline.cleanup()
+        self.scenes.close()
         self.eai.close()
         self.library.close()
 
@@ -372,6 +389,99 @@ class EmpBridge(QObject):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    # ---------- EMP 2.0: Discovery, Scenes, Enhancement, Continuity & Server ----------
+
+    @Slot(str)
+    def runMediaDiscovery(self, query: str) -> None:
+        res = self.discovery.discover(query)
+        self.discoveryResult.emit({
+            "summary": res["summary"],
+            "items": [_item_to_dict(i) for i in res["items"]],
+        })
+
+    @Slot(str)
+    def analyzeVideoScenesAsync(self, file_url_or_path: str) -> None:
+        path = self._normalize_path(file_url_or_path)
+
+        def _worker() -> None:
+            try:
+                entries = self.scenes.analyze_video_scenes(path, max_scenes=10)
+                self.sceneAnalysisFinished.emit([
+                    {
+                        "videoPath": e.video_path,
+                        "videoUrl": QUrl.fromLocalFile(e.video_path).toString(),
+                        "sceneIndex": e.scene_index,
+                        "timestampSec": e.timestamp_sec,
+                        "label": e.label,
+                        "thumbnailUrl": QUrl.fromLocalFile(e.thumbnail_path).toString() if e.thumbnail_path else "",
+                    }
+                    for e in entries
+                ])
+            except Exception as exc:
+                self.statusMessage.emit(f"Scene analysis failed: {exc}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @Slot(str, bool, bool, bool, float, float)
+    def previewVideoEnhancementAsync(
+        self, file_url_or_path: str, denoise: bool, sharpen: bool, hdr_tonemap: bool, brightness: float, contrast: float
+    ) -> None:
+        path = self._normalize_path(file_url_or_path)
+        cfg = VideoEnhancementConfig(
+            denoise=denoise, sharpen=sharpen, hdr_tonemap=hdr_tonemap,
+            brightness=brightness, contrast=contrast,
+        )
+
+        def _worker() -> None:
+            try:
+                out_dir = Path.home() / ".edwin_media_player" / "enhance_preview"
+                orig_p, enh_p = render_comparison_frames(path, out_dir, cfg, timestamp_sec=1.0)
+                self.enhancementComparisonReady.emit(
+                    QUrl.fromLocalFile(str(orig_p)).toString(),
+                    QUrl.fromLocalFile(str(enh_p)).toString(),
+                )
+            except Exception as exc:
+                self.statusMessage.emit(f"Enhancement preview failed: {exc}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @Slot(str)
+    def analyzeAudioProfileAsync(self, file_url_or_path: str) -> None:
+        path = self._normalize_path(file_url_or_path)
+
+        def _worker() -> None:
+            rep = analyze_audio_profile(path)
+            self.audioAnalysisFinished.emit({
+                "profile": rep.detected_profile,
+                "recommendedEq": rep.recommended_eq_preset,
+                "summary": rep.summary,
+            })
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @Slot(str, result=str)
+    def exportContinuityBundle(self, dest_dir_url_or_path: str) -> str:
+        dest_dir = Path(self._normalize_path(dest_dir_url_or_path))
+        out = export_sync_bundle(dest_dir / "emp_continuity_sync.json", self.library, self.eai, self.dsp)
+        return str(out)
+
+    @Slot(str, result=str)
+    def importContinuityBundle(self, file_url_or_path: str) -> str:
+        res = import_sync_bundle(self._normalize_path(file_url_or_path), self.library, self.eai, self.dsp)
+        self.libraryChanged.emit()
+        self.eaiChanged.emit()
+        self.eqChanged.emit()
+        return f"Synced {res['updated_positions']} resume position(s) & {res['merged_preferences']} preference(s)."
+
+    @Slot(bool)
+    def toggleMediaServer(self, start_server: bool) -> None:
+        if start_server:
+            url = self.media_server.start()
+            self.mediaServerChanged.emit(True, url, self.media_server.auth_token)
+        else:
+            self.media_server.stop()
+            self.mediaServerChanged.emit(False, "", "")
+
     @Slot(int, str)
     def decodeDocumentCandidateAsync(self, candidate_index: int, password: str) -> None:
         if not self._current_report or not (0 <= candidate_index < len(self._current_report.candidates)):
@@ -403,6 +513,99 @@ class EmpBridge(QObject):
             })
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    # ---------- EMP 2.0: Discovery, Scenes, Enhancement, Continuity & Server ----------
+
+    @Slot(str)
+    def runMediaDiscovery(self, query: str) -> None:
+        res = self.discovery.discover(query)
+        self.discoveryResult.emit({
+            "summary": res["summary"],
+            "items": [_item_to_dict(i) for i in res["items"]],
+        })
+
+    @Slot(str)
+    def analyzeVideoScenesAsync(self, file_url_or_path: str) -> None:
+        path = self._normalize_path(file_url_or_path)
+
+        def _worker() -> None:
+            try:
+                entries = self.scenes.analyze_video_scenes(path, max_scenes=10)
+                self.sceneAnalysisFinished.emit([
+                    {
+                        "videoPath": e.video_path,
+                        "videoUrl": QUrl.fromLocalFile(e.video_path).toString(),
+                        "sceneIndex": e.scene_index,
+                        "timestampSec": e.timestamp_sec,
+                        "label": e.label,
+                        "thumbnailUrl": QUrl.fromLocalFile(e.thumbnail_path).toString() if e.thumbnail_path else "",
+                    }
+                    for e in entries
+                ])
+            except Exception as exc:
+                self.statusMessage.emit(f"Scene analysis failed: {exc}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @Slot(str, bool, bool, bool, float, float)
+    def previewVideoEnhancementAsync(
+        self, file_url_or_path: str, denoise: bool, sharpen: bool, hdr_tonemap: bool, brightness: float, contrast: float
+    ) -> None:
+        path = self._normalize_path(file_url_or_path)
+        cfg = VideoEnhancementConfig(
+            denoise=denoise, sharpen=sharpen, hdr_tonemap=hdr_tonemap,
+            brightness=brightness, contrast=contrast,
+        )
+
+        def _worker() -> None:
+            try:
+                out_dir = Path.home() / ".edwin_media_player" / "enhance_preview"
+                orig_p, enh_p = render_comparison_frames(path, out_dir, cfg, timestamp_sec=1.0)
+                self.enhancementComparisonReady.emit(
+                    QUrl.fromLocalFile(str(orig_p)).toString(),
+                    QUrl.fromLocalFile(str(enh_p)).toString(),
+                )
+            except Exception as exc:
+                self.statusMessage.emit(f"Enhancement preview failed: {exc}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @Slot(str)
+    def analyzeAudioProfileAsync(self, file_url_or_path: str) -> None:
+        path = self._normalize_path(file_url_or_path)
+
+        def _worker() -> None:
+            rep = analyze_audio_profile(path)
+            self.audioAnalysisFinished.emit({
+                "profile": rep.detected_profile,
+                "recommendedEq": rep.recommended_eq_preset,
+                "summary": rep.summary,
+            })
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @Slot(str, result=str)
+    def exportContinuityBundle(self, dest_dir_url_or_path: str) -> str:
+        dest_dir = Path(self._normalize_path(dest_dir_url_or_path))
+        out = export_sync_bundle(dest_dir / "emp_continuity_sync.json", self.library, self.eai, self.dsp)
+        return str(out)
+
+    @Slot(str, result=str)
+    def importContinuityBundle(self, file_url_or_path: str) -> str:
+        res = import_sync_bundle(self._normalize_path(file_url_or_path), self.library, self.eai, self.dsp)
+        self.libraryChanged.emit()
+        self.eaiChanged.emit()
+        self.eqChanged.emit()
+        return f"Synced {res['updated_positions']} resume position(s) & {res['merged_preferences']} preference(s)."
+
+    @Slot(bool)
+    def toggleMediaServer(self, start_server: bool) -> None:
+        if start_server:
+            url = self.media_server.start()
+            self.mediaServerChanged.emit(True, url, self.media_server.auth_token)
+        else:
+            self.media_server.stop()
+            self.mediaServerChanged.emit(False, "", "")
 
     @Slot(str, str, result=str)
     def exportLastDecoded(self, dest_dir_url_or_path: str, filename: str) -> str:
@@ -459,6 +662,99 @@ class EmpBridge(QObject):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    # ---------- EMP 2.0: Discovery, Scenes, Enhancement, Continuity & Server ----------
+
+    @Slot(str)
+    def runMediaDiscovery(self, query: str) -> None:
+        res = self.discovery.discover(query)
+        self.discoveryResult.emit({
+            "summary": res["summary"],
+            "items": [_item_to_dict(i) for i in res["items"]],
+        })
+
+    @Slot(str)
+    def analyzeVideoScenesAsync(self, file_url_or_path: str) -> None:
+        path = self._normalize_path(file_url_or_path)
+
+        def _worker() -> None:
+            try:
+                entries = self.scenes.analyze_video_scenes(path, max_scenes=10)
+                self.sceneAnalysisFinished.emit([
+                    {
+                        "videoPath": e.video_path,
+                        "videoUrl": QUrl.fromLocalFile(e.video_path).toString(),
+                        "sceneIndex": e.scene_index,
+                        "timestampSec": e.timestamp_sec,
+                        "label": e.label,
+                        "thumbnailUrl": QUrl.fromLocalFile(e.thumbnail_path).toString() if e.thumbnail_path else "",
+                    }
+                    for e in entries
+                ])
+            except Exception as exc:
+                self.statusMessage.emit(f"Scene analysis failed: {exc}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @Slot(str, bool, bool, bool, float, float)
+    def previewVideoEnhancementAsync(
+        self, file_url_or_path: str, denoise: bool, sharpen: bool, hdr_tonemap: bool, brightness: float, contrast: float
+    ) -> None:
+        path = self._normalize_path(file_url_or_path)
+        cfg = VideoEnhancementConfig(
+            denoise=denoise, sharpen=sharpen, hdr_tonemap=hdr_tonemap,
+            brightness=brightness, contrast=contrast,
+        )
+
+        def _worker() -> None:
+            try:
+                out_dir = Path.home() / ".edwin_media_player" / "enhance_preview"
+                orig_p, enh_p = render_comparison_frames(path, out_dir, cfg, timestamp_sec=1.0)
+                self.enhancementComparisonReady.emit(
+                    QUrl.fromLocalFile(str(orig_p)).toString(),
+                    QUrl.fromLocalFile(str(enh_p)).toString(),
+                )
+            except Exception as exc:
+                self.statusMessage.emit(f"Enhancement preview failed: {exc}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @Slot(str)
+    def analyzeAudioProfileAsync(self, file_url_or_path: str) -> None:
+        path = self._normalize_path(file_url_or_path)
+
+        def _worker() -> None:
+            rep = analyze_audio_profile(path)
+            self.audioAnalysisFinished.emit({
+                "profile": rep.detected_profile,
+                "recommendedEq": rep.recommended_eq_preset,
+                "summary": rep.summary,
+            })
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @Slot(str, result=str)
+    def exportContinuityBundle(self, dest_dir_url_or_path: str) -> str:
+        dest_dir = Path(self._normalize_path(dest_dir_url_or_path))
+        out = export_sync_bundle(dest_dir / "emp_continuity_sync.json", self.library, self.eai, self.dsp)
+        return str(out)
+
+    @Slot(str, result=str)
+    def importContinuityBundle(self, file_url_or_path: str) -> str:
+        res = import_sync_bundle(self._normalize_path(file_url_or_path), self.library, self.eai, self.dsp)
+        self.libraryChanged.emit()
+        self.eaiChanged.emit()
+        self.eqChanged.emit()
+        return f"Synced {res['updated_positions']} resume position(s) & {res['merged_preferences']} preference(s)."
+
+    @Slot(bool)
+    def toggleMediaServer(self, start_server: bool) -> None:
+        if start_server:
+            url = self.media_server.start()
+            self.mediaServerChanged.emit(True, url, self.media_server.auth_token)
+        else:
+            self.media_server.stop()
+            self.mediaServerChanged.emit(False, "", "")
+
     # ---------- Network Streams ----------
 
     @Slot(str)
@@ -478,6 +774,99 @@ class EmpBridge(QObject):
             })
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    # ---------- EMP 2.0: Discovery, Scenes, Enhancement, Continuity & Server ----------
+
+    @Slot(str)
+    def runMediaDiscovery(self, query: str) -> None:
+        res = self.discovery.discover(query)
+        self.discoveryResult.emit({
+            "summary": res["summary"],
+            "items": [_item_to_dict(i) for i in res["items"]],
+        })
+
+    @Slot(str)
+    def analyzeVideoScenesAsync(self, file_url_or_path: str) -> None:
+        path = self._normalize_path(file_url_or_path)
+
+        def _worker() -> None:
+            try:
+                entries = self.scenes.analyze_video_scenes(path, max_scenes=10)
+                self.sceneAnalysisFinished.emit([
+                    {
+                        "videoPath": e.video_path,
+                        "videoUrl": QUrl.fromLocalFile(e.video_path).toString(),
+                        "sceneIndex": e.scene_index,
+                        "timestampSec": e.timestamp_sec,
+                        "label": e.label,
+                        "thumbnailUrl": QUrl.fromLocalFile(e.thumbnail_path).toString() if e.thumbnail_path else "",
+                    }
+                    for e in entries
+                ])
+            except Exception as exc:
+                self.statusMessage.emit(f"Scene analysis failed: {exc}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @Slot(str, bool, bool, bool, float, float)
+    def previewVideoEnhancementAsync(
+        self, file_url_or_path: str, denoise: bool, sharpen: bool, hdr_tonemap: bool, brightness: float, contrast: float
+    ) -> None:
+        path = self._normalize_path(file_url_or_path)
+        cfg = VideoEnhancementConfig(
+            denoise=denoise, sharpen=sharpen, hdr_tonemap=hdr_tonemap,
+            brightness=brightness, contrast=contrast,
+        )
+
+        def _worker() -> None:
+            try:
+                out_dir = Path.home() / ".edwin_media_player" / "enhance_preview"
+                orig_p, enh_p = render_comparison_frames(path, out_dir, cfg, timestamp_sec=1.0)
+                self.enhancementComparisonReady.emit(
+                    QUrl.fromLocalFile(str(orig_p)).toString(),
+                    QUrl.fromLocalFile(str(enh_p)).toString(),
+                )
+            except Exception as exc:
+                self.statusMessage.emit(f"Enhancement preview failed: {exc}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @Slot(str)
+    def analyzeAudioProfileAsync(self, file_url_or_path: str) -> None:
+        path = self._normalize_path(file_url_or_path)
+
+        def _worker() -> None:
+            rep = analyze_audio_profile(path)
+            self.audioAnalysisFinished.emit({
+                "profile": rep.detected_profile,
+                "recommendedEq": rep.recommended_eq_preset,
+                "summary": rep.summary,
+            })
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @Slot(str, result=str)
+    def exportContinuityBundle(self, dest_dir_url_or_path: str) -> str:
+        dest_dir = Path(self._normalize_path(dest_dir_url_or_path))
+        out = export_sync_bundle(dest_dir / "emp_continuity_sync.json", self.library, self.eai, self.dsp)
+        return str(out)
+
+    @Slot(str, result=str)
+    def importContinuityBundle(self, file_url_or_path: str) -> str:
+        res = import_sync_bundle(self._normalize_path(file_url_or_path), self.library, self.eai, self.dsp)
+        self.libraryChanged.emit()
+        self.eaiChanged.emit()
+        self.eqChanged.emit()
+        return f"Synced {res['updated_positions']} resume position(s) & {res['merged_preferences']} preference(s)."
+
+    @Slot(bool)
+    def toggleMediaServer(self, start_server: bool) -> None:
+        if start_server:
+            url = self.media_server.start()
+            self.mediaServerChanged.emit(True, url, self.media_server.auth_token)
+        else:
+            self.media_server.stop()
+            self.mediaServerChanged.emit(False, "", "")
 
     # ---------- Edwin Intelligence & Plugins ----------
 
@@ -648,6 +1037,99 @@ class EmpBridge(QObject):
             })
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    # ---------- EMP 2.0: Discovery, Scenes, Enhancement, Continuity & Server ----------
+
+    @Slot(str)
+    def runMediaDiscovery(self, query: str) -> None:
+        res = self.discovery.discover(query)
+        self.discoveryResult.emit({
+            "summary": res["summary"],
+            "items": [_item_to_dict(i) for i in res["items"]],
+        })
+
+    @Slot(str)
+    def analyzeVideoScenesAsync(self, file_url_or_path: str) -> None:
+        path = self._normalize_path(file_url_or_path)
+
+        def _worker() -> None:
+            try:
+                entries = self.scenes.analyze_video_scenes(path, max_scenes=10)
+                self.sceneAnalysisFinished.emit([
+                    {
+                        "videoPath": e.video_path,
+                        "videoUrl": QUrl.fromLocalFile(e.video_path).toString(),
+                        "sceneIndex": e.scene_index,
+                        "timestampSec": e.timestamp_sec,
+                        "label": e.label,
+                        "thumbnailUrl": QUrl.fromLocalFile(e.thumbnail_path).toString() if e.thumbnail_path else "",
+                    }
+                    for e in entries
+                ])
+            except Exception as exc:
+                self.statusMessage.emit(f"Scene analysis failed: {exc}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @Slot(str, bool, bool, bool, float, float)
+    def previewVideoEnhancementAsync(
+        self, file_url_or_path: str, denoise: bool, sharpen: bool, hdr_tonemap: bool, brightness: float, contrast: float
+    ) -> None:
+        path = self._normalize_path(file_url_or_path)
+        cfg = VideoEnhancementConfig(
+            denoise=denoise, sharpen=sharpen, hdr_tonemap=hdr_tonemap,
+            brightness=brightness, contrast=contrast,
+        )
+
+        def _worker() -> None:
+            try:
+                out_dir = Path.home() / ".edwin_media_player" / "enhance_preview"
+                orig_p, enh_p = render_comparison_frames(path, out_dir, cfg, timestamp_sec=1.0)
+                self.enhancementComparisonReady.emit(
+                    QUrl.fromLocalFile(str(orig_p)).toString(),
+                    QUrl.fromLocalFile(str(enh_p)).toString(),
+                )
+            except Exception as exc:
+                self.statusMessage.emit(f"Enhancement preview failed: {exc}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @Slot(str)
+    def analyzeAudioProfileAsync(self, file_url_or_path: str) -> None:
+        path = self._normalize_path(file_url_or_path)
+
+        def _worker() -> None:
+            rep = analyze_audio_profile(path)
+            self.audioAnalysisFinished.emit({
+                "profile": rep.detected_profile,
+                "recommendedEq": rep.recommended_eq_preset,
+                "summary": rep.summary,
+            })
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @Slot(str, result=str)
+    def exportContinuityBundle(self, dest_dir_url_or_path: str) -> str:
+        dest_dir = Path(self._normalize_path(dest_dir_url_or_path))
+        out = export_sync_bundle(dest_dir / "emp_continuity_sync.json", self.library, self.eai, self.dsp)
+        return str(out)
+
+    @Slot(str, result=str)
+    def importContinuityBundle(self, file_url_or_path: str) -> str:
+        res = import_sync_bundle(self._normalize_path(file_url_or_path), self.library, self.eai, self.dsp)
+        self.libraryChanged.emit()
+        self.eaiChanged.emit()
+        self.eqChanged.emit()
+        return f"Synced {res['updated_positions']} resume position(s) & {res['merged_preferences']} preference(s)."
+
+    @Slot(bool)
+    def toggleMediaServer(self, start_server: bool) -> None:
+        if start_server:
+            url = self.media_server.start()
+            self.mediaServerChanged.emit(True, url, self.media_server.auth_token)
+        else:
+            self.media_server.stop()
+            self.mediaServerChanged.emit(False, "", "")
 
     @staticmethod
     def _normalize_path(url_or_path: str) -> str:

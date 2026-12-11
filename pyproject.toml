@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "edwin-media-player"
-version = "1.0.0"
-description = "Edwin Media Player (EMP) - Beyond Playback. Beyond Formats."
+version = "2.0.0"
+description = "Edwin Media Player 2.0 (EMP) - Beyond Playback. Beyond Formats. Beyond Expectations."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
