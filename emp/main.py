@@ -36,32 +36,54 @@ def main(argv: list[str] | None = None) -> int:
     os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
     os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
-    app = QGuiApplication(argv if argv is not None else sys.argv)
-    app.setApplicationName("Edwin Media Player 2.0")
-    app.setOrganizationName("EdwinMedia")
-    app.setApplicationVersion("2.0.0")
+    log_dir = Path.home() / ".edwin_media_player"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / "emp_startup.log"
 
-    bridge = EmpBridge()
-    app.aboutToQuit.connect(bridge.shutdown)
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        meipass = Path(sys._MEIPASS)
+        qml_dir = meipass / "PySide6" / "qml"
+        if qml_dir.exists():
+            os.environ.setdefault("QML2_IMPORT_PATH", str(qml_dir))
+            os.environ.setdefault("QML_IMPORT_PATH", str(qml_dir))
+        base_emp = meipass / "emp"
+    else:
+        base_emp = Path(__file__).resolve().parent
 
-    engine = QQmlApplicationEngine()
-    engine.rootContext().setContextProperty("empBridge", bridge)
-
-    qml_path = Path(__file__).resolve().parent / "ui" / "qml" / "Main.qml"
-    engine.load(QUrl.fromLocalFile(str(qml_path)))
-
-    if not engine.rootObjects():
-        bridge.shutdown()
-        return 1
-
-    root_win = engine.rootObjects()[0]
     try:
-        hwnd = int(root_win.winId())
-        _enable_windows_mica_backdrop(hwnd)
-    except Exception:
-        pass
+        app = QGuiApplication(argv if argv is not None else sys.argv)
+        app.setApplicationName("Edwin Media Player 2.0")
+        app.setOrganizationName("EdwinMedia")
+        app.setApplicationVersion("2.0.0")
 
-    return app.exec()
+        bridge = EmpBridge()
+        app.aboutToQuit.connect(bridge.shutdown)
+
+        engine = QQmlApplicationEngine()
+        qml_warnings: list[str] = []
+        engine.warnings.connect(lambda ws: qml_warnings.extend(w.toString() for w in ws))
+        engine.rootContext().setContextProperty("empBridge", bridge)
+
+        qml_path = base_emp / "ui" / "qml" / "Main.qml"
+        engine.load(QUrl.fromLocalFile(str(qml_path)))
+
+        if not engine.rootObjects():
+            log_file.write_text("QML load failed:\n" + "\n".join(qml_warnings), encoding="utf-8")
+            bridge.shutdown()
+            return 1
+
+        root_win = engine.rootObjects()[0]
+        try:
+            hwnd = int(root_win.winId())
+            _enable_windows_mica_backdrop(hwnd)
+        except Exception:
+            pass
+
+        return app.exec()
+    except Exception as exc:
+        import traceback
+        log_file.write_text(traceback.format_exc(), encoding="utf-8")
+        return 1
 
 
 if __name__ == "__main__":
